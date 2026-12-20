@@ -76,6 +76,10 @@ class ChandlerSystemsAPI:
         self._nack_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
         self.disconnect_event: asyncio.Event = asyncio.Event()
+        # Set on every notification, keep-alives included: the device pushes data
+        # only when it changes and otherwise sends MARCO every ~1.2 s.
+        self.activity_event: asyncio.Event = asyncio.Event()
+        self.on_activity: Callable[[], None] | None = None
 
     async def connect(self, ble_device: BLEDevice) -> bool:
         """Connect to the Chandler Systems device."""
@@ -136,8 +140,9 @@ class ChandlerSystemsAPI:
                     # Connection already dropped; skip the reset and proceed to cleanup.
                     _LOGGER.debug("Device already disconnected, skipping reset command")
                 self._connected = False
-                # Short delay to allow it to process the disconnect
-                await asyncio.sleep(0.1)
+                # The API guide's disconnect waits 150 ms after "R" so the
+                # device can finish its side before the link is dropped.
+                await asyncio.sleep(0.15)
                 # disconnect the client
                 await self.client.disconnect()
                 _LOGGER.info(
@@ -205,7 +210,7 @@ class ChandlerSystemsAPI:
                         f"Invalid auth key length, expected 16, got {len(token_bytes)} bytes"
                     )
 
-                _LOGGER.debug("Sending Auth Token: %s", token_bytes.hex())
+                _LOGGER.debug("Sending Auth Token")
                 self._drain_response_queue()
                 await self._write_gatt(token_bytes, lock=False)
 
@@ -362,6 +367,9 @@ class ChandlerSystemsAPI:
         self, _characteristic: BleakGATTCharacteristic, data: bytearray
     ) -> None:
         """Handle incoming notifications by scheduling async processing."""
+        self.activity_event.set()
+        if self.on_activity is not None:
+            self.on_activity()
         self.hass.async_create_background_task(
             self._async_handle_notification(data),
             f"chandler_systems_notify_{self.address}",

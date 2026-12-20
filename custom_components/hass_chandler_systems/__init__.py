@@ -13,7 +13,7 @@ from .coordinator import ChandlerSystemsConfigEntry, ChandlerSystemsCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-_PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
+_PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.SWITCH]
 
 
 async def async_setup_entry(
@@ -35,10 +35,21 @@ async def async_setup_entry(
     # Start listening for BLE advertisements; unsubscribes on entry unload
     entry.async_on_unload(coordinator.async_start())
 
-    if not await coordinator.async_wait_ready():
-        raise ConfigEntryNotReady(
-            f"Timed out waiting for Chandler Systems device {address} to become ready"
-        )
+    # The first setup needs live data to learn the device type. Later setups
+    # can use the identification cached from that data, so the entry (and its
+    # health entities) still load while polling is off or the device is hung.
+    if coordinator.polling_enabled or not coordinator.has_cached_device_data:
+        ready = await coordinator.async_wait_ready()
+        if not ready and not coordinator.has_cached_device_data:
+            raise ConfigEntryNotReady(
+                f"Timed out waiting for Chandler Systems device {address} to become ready"
+            )
+        if not ready:
+            _LOGGER.warning(
+                "Chandler Systems device %s did not answer during setup; "
+                "using cached device information",
+                address,
+            )
 
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     return True
