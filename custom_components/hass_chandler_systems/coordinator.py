@@ -480,6 +480,33 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
                 return True
         return False
 
+    async def async_shutdown_disconnect(self) -> None:
+        """End the session cleanly when Home Assistant stops.
+
+        Runs as a shutdown job, i.e. before EVENT_HOMEASSISTANT_STOP, while the
+        Bluetooth proxies are still connected. Without it the open session is
+        abandoned at shutdown and the link is cut with no "R", which left the
+        device hung after a restart (2026-12-26). _needs_poll requires
+        CoreState.running, so no new session starts once stopping begins.
+        """
+        api = self._api
+        if api is None:
+            return
+        _LOGGER.debug("Home Assistant stopping, disconnecting %s", self.address)
+        # Ends the session's wait loop; its finally block then finds the API
+        # already disconnected.
+        api.disconnect_event.set()
+        try:
+            # The write lock may be held by an auth handshake in progress
+            # (up to ~10 s of ACK/response waits); stay under the 20 s limit
+            # HA gives all shutdown jobs.
+            async with asyncio.timeout(15):
+                await api.disconnect()
+        except (TimeoutError, BleakError, ChandlerSystemsConnectionError) as err:
+            _LOGGER.warning(
+                "Could not disconnect %s cleanly at shutdown: %s", self.address, err
+            )
+
     async def async_disconnect(self) -> None:
         """Disconnect from the device and clean up the API instance."""
         if self._api is not None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from homeassistant.const import CONF_ADDRESS, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HassJob, HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import CONF_AUTH_KEY
@@ -34,6 +34,10 @@ async def async_setup_entry(
 
     # Start listening for BLE advertisements; unsubscribes on entry unload
     entry.async_on_unload(coordinator.async_start())
+    # Disconnect cleanly (with "R") before HA stops the Bluetooth proxies.
+    entry.async_on_unload(
+        hass.async_add_shutdown_job(HassJob(coordinator.async_shutdown_disconnect))
+    )
 
     # The first setup needs live data to learn the device type. Later setups
     # can use the identification cached from that data, so the entry (and its
