@@ -121,11 +121,17 @@ Chandler's guide says so too. This integration is built to avoid triggering that
 - If the device does not answer during startup, the entry still loads from the device information cached from
   the last session.
 
+### Example alerts and dashboard
+
+[`examples/`](examples/) has a package with phone alerts (not responding, rejected key, connection left off,
+salt low) and a ready-made dashboard.
+
 ## Troubleshooting
 
 - **Device not discovered**: Ensure your Bluetooth adapter is working and the device is powered on and within range. ESPHome Bluetooth proxies can extend range.
 - **Authentication failed**: Verify your API key is correct. It should be a UUID (32 hex characters, with or without dashes).
-- **Frequent disconnections**: The integration connects on a polling interval, exchanges data, then disconnects. This is normal behavior — it will reconnect automatically on the next poll cycle.
+- **Reconnects about every hour**: The device drops the link roughly hourly and HA reconnects within a minute or two. This is normal.
+- **Device stops responding until power cycled**: Make sure the Legacy View app and HA are never connected at the same time (turn the Bluetooth connection switch off first). Then power cycle the softener (unplug it for 10 seconds).
 - **Missing sensors**: Some sensors only appear for specific device types. Softener-specific sensors (salt, hardness, brine) won't appear for filter-only devices.
 
 ## Contributing
