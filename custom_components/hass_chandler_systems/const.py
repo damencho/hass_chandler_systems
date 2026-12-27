@@ -56,6 +56,12 @@ IDLE_DISCONNECT_TIMEOUT = 10
 # Covers the gap between hourly sessions (MIN_POLL_DURATION + advertisement).
 RESPONDING_TIMEOUT = 300
 
+# Weakest advertisement RSSI (dBm) a proxy may have and still be used to
+# connect. A link that drops between the ID packet and the auth response
+# leaves this firmware hung until a power cycle (2026-12-27: a reconnect via a
+# distant proxy did exactly that), so a weak path is never worth trying.
+MIN_CONNECT_RSSI = -85
+
 # Maximum connection duration — absolute cap on how long a poll connection stays open
 MAX_CONNECTION_TIMEOUT = 3600
 

@@ -17,6 +17,7 @@ from bleak import BleakError
 from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+from habluetooth import HaBleakClientWrapper
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
@@ -31,6 +32,7 @@ from .const import (
     HEADER_POLO,
     HEADER_SINGLE_PACKET,
     KEY_FIRMWARE_VERSION,
+    MIN_CONNECT_RSSI,
     MIN_DATA_PACKET_SIZE,
     PACKET_CRC_SIZE,
     PACKET_HEADER_SIZE,
@@ -54,6 +56,71 @@ class ChandlerSystemsAuthenticationError(ChandlerSystemsAPIError):
     """Exception raised for authentication errors."""
 
 
+# Under Home Assistant every BleakClient goes through HaBleakClientWrapper,
+# which picks the connection path (adapter or proxy) itself.
+_CLIENT_BASE: type = (
+    BleakClientWithServiceCache
+    if issubclass(BleakClientWithServiceCache, HaBleakClientWrapper)
+    else HaBleakClientWrapper
+)
+
+
+class StrongestPathClient(_CLIENT_BASE):
+    """BLE client that connects only through a proxy that hears the device well.
+
+    habluetooth ranks paths by RSSI minus penalties for earlier GATT failures
+    and busy slots, so after a failure or two it moves to a weaker proxy. On
+    this firmware a link that drops mid-handshake hangs the controller, so
+    try paths strongest first and never one below MIN_CONNECT_RSSI.
+    """
+
+    def __init__(
+        self, address_or_ble_device: BLEDevice | str, *args: Any, **kwargs: Any
+    ) -> None:
+        """Remember the address; the wrapper keeps it in a private attribute."""
+        super().__init__(address_or_ble_device, *args, **kwargs)
+        self._target_address: str = getattr(
+            address_or_ble_device, "address", str(address_or_ble_device)
+        )
+
+    def _async_get_best_available_backend_and_device(self, manager: Any) -> Any:
+        """Return the strongest path with a free slot, or raise BleakError."""
+        address = self._target_address
+        devices = sorted(
+            manager.async_scanner_devices_by_address(address, True),
+            key=lambda dev: dev.advertisement.rssi or -127,
+            reverse=True,
+        )
+        for dev in devices:
+            rssi = dev.advertisement.rssi
+            if rssi is None or rssi < MIN_CONNECT_RSSI:
+                break
+            if backend := self._async_get_backend_for_ble_device(
+                manager, dev.scanner, dev.ble_device
+            ):
+                _LOGGER.info(
+                    "%s: connecting through %s (RSSI %s)",
+                    address,
+                    dev.scanner.name,
+                    rssi,
+                )
+                return backend
+        heard = ", ".join(
+            f"{dev.scanner.name} ({dev.advertisement.rssi} dBm)" for dev in devices
+        )
+        raise BleakError(
+            f"{address}: no connection path with RSSI >= {MIN_CONNECT_RSSI} dBm"
+            f" and a free slot (heard by: {heard or 'none'})"
+        )
+
+
+if not hasattr(HaBleakClientWrapper, "_async_get_best_available_backend_and_device"):
+    _LOGGER.warning(
+        "habluetooth no longer has _async_get_best_available_backend_and_device;"
+        " connections will not be limited to the strongest proxy"
+    )
+
+
 class ChandlerSystemsAPI:
     """API client for Chandler Systems Signature devices."""
 
@@ -61,7 +128,7 @@ class ChandlerSystemsAPI:
         """Initialize the API client."""
         self.hass = hass
         self.address = address
-        self.client: BleakClientWithServiceCache | None = None
+        self.client: StrongestPathClient | None = None
         self._connected = False
         self._callbacks: list[Callable[[dict[str, Any]], None]] = []
 
@@ -85,7 +152,7 @@ class ChandlerSystemsAPI:
         """Connect to the Chandler Systems device."""
         try:
             self.client = await establish_connection(
-                BleakClientWithServiceCache,
+                StrongestPathClient,
                 ble_device,
                 ble_device.name or ble_device.address,
                 disconnected_callback=self._on_ble_disconnect,
