@@ -132,6 +132,7 @@ salt low) and a ready-made dashboard.
 - **Authentication failed**: Verify your API key is correct. It should be a UUID (32 hex characters, with or without dashes).
 - **Reconnects about every hour**: The device drops the link roughly hourly and HA reconnects within a minute or two. This is normal.
 - **Device stops responding until power cycled**: Make sure the Legacy View app and HA are never connected at the same time (turn the Bluetooth connection switch off first). Then power cycle the softener (unplug it for 10 seconds).
+- **Reporting a hang**: before you power cycle, download the diagnostics (Settings → Devices & services → Chandler Systems → ⋮ → **Download diagnostics**). The file has the last 100 connection attempts: which proxy was used, how far the handshake got, the packet timeline and why each session ended. It survives restarts. The API key, Bluetooth address and serial numbers are redacted, and it contains no readings. Do not turn on ESPHome or `aioesphomeapi` debug logging for a report: at debug level that library logs the bytes written to the device, and one of those writes is the API key.
 - **Missing sensors**: Some sensors only appear for specific device types. Softener-specific sensors (salt, hardness, brine) won't appear for filter-only devices.
 
 ## Contributing

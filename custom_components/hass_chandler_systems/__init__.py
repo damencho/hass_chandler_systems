@@ -7,9 +7,14 @@ import logging
 from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HassJob, HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.storage import Store
 
-from .const import CONF_AUTH_KEY
-from .coordinator import ChandlerSystemsConfigEntry, ChandlerSystemsCoordinator
+from .const import CONF_AUTH_KEY, DOMAIN
+from .coordinator import (
+    SESSION_STORE_VERSION,
+    ChandlerSystemsConfigEntry,
+    ChandlerSystemsCoordinator,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,6 +36,7 @@ async def async_setup_entry(
         config_entry=entry,
     )
     entry.runtime_data = coordinator
+    await coordinator.async_load_session_log()
 
     # Start listening for BLE advertisements; unsubscribes on entry unload
     entry.async_on_unload(coordinator.async_start())
@@ -57,6 +63,16 @@ async def async_setup_entry(
 
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     return True
+
+
+async def async_remove_entry(
+    hass: HomeAssistant, entry: ChandlerSystemsConfigEntry
+) -> None:
+    """Delete the saved connection history with the entry."""
+    store: Store = Store(
+        hass, SESSION_STORE_VERSION, f"{DOMAIN}.sessions.{entry.entry_id}"
+    )
+    await store.async_remove()
 
 
 async def async_unload_entry(

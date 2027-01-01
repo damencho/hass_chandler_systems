@@ -40,6 +40,7 @@ from .const import (
     SIGNATURE_SERVICE_UUID,
     WRITE_CHARACTERISTIC_UUID,
 )
+from .session_log import SessionTrace
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,6 +83,8 @@ class StrongestPathClient(_CLIENT_BASE):
         self._target_address: str = getattr(
             address_or_ble_device, "address", str(address_or_ble_device)
         )
+        # (proxy name, RSSI) of the path used, for the session trace.
+        self.chosen_path: tuple[str, int] | None = None
 
     def _async_get_best_available_backend_and_device(self, manager: Any) -> Any:
         """Return the strongest path with a free slot, or raise BleakError."""
@@ -104,6 +107,7 @@ class StrongestPathClient(_CLIENT_BASE):
                     dev.scanner.name,
                     rssi,
                 )
+                self.chosen_path = (dev.scanner.name, rssi)
                 return backend
         heard = ", ".join(
             f"{dev.scanner.name} ({dev.advertisement.rssi} dBm)" for dev in devices
@@ -147,6 +151,8 @@ class ChandlerSystemsAPI:
         # only when it changes and otherwise sends MARCO every ~1.2 s.
         self.activity_event: asyncio.Event = asyncio.Event()
         self.on_activity: Callable[[], None] | None = None
+        # Timeline of this connection attempt, for the diagnostics download.
+        self.trace = SessionTrace()
 
     async def connect(self, ble_device: BLEDevice) -> bool:
         """Connect to the Chandler Systems device."""
@@ -158,6 +164,8 @@ class ChandlerSystemsAPI:
                 disconnected_callback=self._on_ble_disconnect,
             )
             self._connected = True
+            if chosen := getattr(self.client, "chosen_path", None):
+                self.trace.path, self.trace.rssi = chosen
 
             # Find signature service and characteristics
             service = self.client.services.get_service(SIGNATURE_SERVICE_UUID)
@@ -182,6 +190,7 @@ class ChandlerSystemsAPI:
             )
             # Subscribe to data sent by the device
             await self.client.start_notify(self._read_char, self._receive_handler)
+            self.trace.connected()
 
             _LOGGER.info("Connected to Chandler Systems device %s", self.address)
         except BleakError as err:
@@ -203,7 +212,9 @@ class ChandlerSystemsAPI:
                 # Send reset command to prompt device to disconnect
                 try:
                     await self._write_gatt(b"R", lock=False)
+                    self.trace.event("tx R")
                 except ChandlerSystemsConnectionError:
+                    self.trace.event("tx R failed")
                     # Connection already dropped; skip the reset and proceed to cleanup.
                     _LOGGER.debug("Device already disconnected, skipping reset command")
                 self._connected = False
@@ -212,6 +223,7 @@ class ChandlerSystemsAPI:
                 await asyncio.sleep(0.15)
                 # disconnect the client
                 await self.client.disconnect()
+                self.trace.event("disconnected")
                 _LOGGER.info(
                     "Disconnected from Chandler Systems device %s", self.address
                 )
@@ -230,6 +242,7 @@ class ChandlerSystemsAPI:
             # Step 1: Send ID Status Packet (0xEA)
             _LOGGER.debug("Sending ID Status Packet (0xEA) for device identification")
             await self._write_gatt(b"\xea", lock=lock)
+            self.trace.event("tx ID")
             # Step 2: Wait for ACK
             got_ack = await self._wait_for_ack(timeout=5)
             if not got_ack:
@@ -280,6 +293,7 @@ class ChandlerSystemsAPI:
                 _LOGGER.debug("Sending Auth Token")
                 self._drain_response_queue()
                 await self._write_gatt(token_bytes, lock=False)
+                self.trace.event("tx auth token")
 
                 # Step 5: wait for auth response (skip any non-auth data
                 # the device may send before the auth status)
@@ -292,16 +306,19 @@ class ChandlerSystemsAPI:
                     _LOGGER.debug("Received Auth Response: %s", auth_response)
 
                     # Check for failure: {"as": 2} means authorized
+                    self.trace.event(f"auth response as={auth_response.get('as')}")
                     if auth_response.get("as") != 2:
                         _LOGGER.error(
                             "Authentication failed: Device reported unauthorized"
                         )
                         raise ConfigEntryAuthFailed("API key was rejected by device")
 
+                    self.trace.authenticated()
                     _LOGGER.info(
                         "Authentication successful for device %s", self.address
                     )
                 except TimeoutError:
+                    self.trace.event("auth response timeout")
                     _LOGGER.warning("Timeout waiting for Auth Response")
                     return False
                 else:
@@ -320,6 +337,7 @@ class ChandlerSystemsAPI:
         self._drain_response_queue()
         # Send command (each chunk write is serialized by the write lock,
         # so this will wait for any in-flight ACK/NAK/POLO to finish first)
+        self.trace.event(f"tx command {sorted(json_data)}")
         await self._send_json(json_data)
 
         # Wait for response
@@ -464,18 +482,22 @@ class ChandlerSystemsAPI:
         # Handle Status Packets (1 byte)
         if len(data) == 1:
             if header == HEADER_ACK:
+                self.trace.rx("ACK")
                 self._ack_event.set()
                 _LOGGER.debug("[receive_handler] Received ACK from device")
                 return
             if header == HEADER_NAK:
+                self.trace.rx("NAK")
                 self._nack_event.set()
                 _LOGGER.warning("[receive_handler] Received NAK from device")
                 return
             if header == HEADER_MARCO:
+                self.trace.rx("MARCO")
                 _LOGGER.debug("[receive_handler] got MARCO, sending POLO")
                 await self._send_status_packet(HEADER_POLO)
                 return
             if header == HEADER_POLO:
+                self.trace.rx("POLO")
                 return
 
             _LOGGER.debug(
@@ -495,6 +517,7 @@ class ChandlerSystemsAPI:
         received_crc = int.from_bytes(data[-PACKET_CRC_SIZE:], "little")
 
         if not self._verify_crc(received_crc, payload_with_header):
+            self.trace.rx("bad CRC")
             _LOGGER.warning("[receive_handler] CRC mismatch on received packet")
             await self._send_status_packet(HEADER_NAK)
             return
@@ -517,9 +540,15 @@ class ChandlerSystemsAPI:
                 json_str = self._receive_buffer.decode("utf-8")
                 _LOGGER.debug("[receive_handler] decoded JSON: %s", json_str)
                 json_data = json.loads(json_str)
+                # Key names only: values include settings and usage.
+                keys = sorted(json_data) if isinstance(json_data, dict) else []
+                self.trace.rx(
+                    f"data {keys[:6]}{'+' + str(len(keys) - 6) if len(keys) > 6 else ''}"
+                )
 
                 self._response_queue.put_nowait(json_data)
             except json.JSONDecodeError:
+                self.trace.rx("bad JSON")
                 _LOGGER.error("[receive_handler] Failed to decode JSON response")
             finally:
                 self._receive_buffer.clear()
@@ -588,6 +617,7 @@ class ChandlerSystemsAPI:
         try:
             await self._write_gatt(bytes([status]))
         except (ChandlerSystemsConnectionError, BleakError) as err:
+            self.trace.event(f"tx 0x{status:02X} failed")
             _LOGGER.error("Failed to send status packet 0x%02X: %s", status, err)
             raise
 
@@ -603,6 +633,7 @@ class ChandlerSystemsAPI:
             # Already marked disconnected (e.g. our own disconnect() ran first).
             return
         _LOGGER.info("BLE connection to %s dropped", self.address)
+        self.trace.link_dropped()
         self._connected = False
         self.disconnect_event.set()
 

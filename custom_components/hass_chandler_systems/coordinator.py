@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 from datetime import datetime
 import logging
@@ -29,6 +30,7 @@ from homeassistant.helpers.issue_registry import (
     async_create_issue,
     async_delete_issue,
 )
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -57,6 +59,22 @@ from .const import (
     OPT_POLLING_ENABLED,
 )
 from .device_info import format_device_info
+from .session_log import (
+    END_AUTH_REJECTED,
+    END_DROPPED,
+    END_ERROR,
+    END_MAX_TIME,
+    END_SHUTDOWN,
+    END_SILENT,
+    END_SWITCH_OFF,
+    SessionTrace,
+)
+
+# Connection attempts kept for the diagnostics download. At one attempt
+# every minute or two this covers an hour or more before a hang; with
+# hour-long sessions it covers days.
+SESSION_LOG_SIZE = 100
+SESSION_STORE_VERSION = 1
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -114,6 +132,12 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
         # attempt is a connect that ends without a session, the pattern that
         # has hung this firmware.
         self.auth_failed = False
+
+        # Recent connection attempts, saved so they survive a restart.
+        self._session_log: deque[dict[str, Any]] = deque(maxlen=SESSION_LOG_SIZE)
+        self._session_store: Store[dict[str, Any]] = Store(
+            hass, SESSION_STORE_VERSION, f"{DOMAIN}.sessions.{config_entry.entry_id}"
+        )
 
         # Identification cached from an earlier run: lets the entry set up with
         # the right device and sensor set while the device is not answering.
@@ -201,6 +225,11 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
                             task.cancel()
 
                         if disconnect_task in done:
+                            api.trace.finish(
+                                END_DROPPED
+                                if api.trace.link_dropped_after is not None
+                                else "disconnected"
+                            )
                             _LOGGER.info(
                                 "BLE connection to %s ended, exiting wait loop",
                                 self.address,
@@ -209,6 +238,7 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
                         if not done:
                             # Not even a keep-alive: the device stopped
                             # responding mid-session.
+                            api.trace.finish(END_SILENT)
                             self._record_failure(
                                 ChandlerSystemsConnectionError(
                                     "Device went silent during the session"
@@ -217,11 +247,13 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
                             break
                         # Activity — loop and keep waiting.
             except TimeoutError:
+                api.trace.finish(END_MAX_TIME)
                 _LOGGER.debug(
                     "Max connection time reached for %s, disconnecting",
                     self.address,
                 )
         except (ChandlerSystemsAuthenticationError, ConfigEntryAuthFailed) as err:
+            api.trace.finish(END_AUTH_REJECTED, err)
             self._record_failure(err)
             self.auth_failed = True
             _LOGGER.error(
@@ -232,6 +264,10 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
             self.config_entry.async_start_reauth(self.hass)
             raise UpdateFailed(f"API key rejected by {self.address}: {err}") from err
         except (ChandlerSystemsConnectionError, BleakError, TimeoutError) as err:
+            api.trace.finish(
+                END_DROPPED if api.trace.link_dropped_after is not None else END_ERROR,
+                err,
+            )
             self._record_failure(err)
             async_create_issue(
                 self.hass,
@@ -244,6 +280,7 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
             )
             raise UpdateFailed(f"Failed to connect to {self.address}: {err}") from err
         except Exception as err:
+            api.trace.finish(END_ERROR, err)
             self._record_failure(err)
             raise
         finally:
@@ -253,6 +290,7 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
                 self._api = None
             self.session_active = False
             await api.disconnect()
+            self._record_session(api.trace)
             self.async_update_listeners()
 
         return self.data or {}
@@ -379,6 +417,7 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
         if not enabled:
             self._ready_event.set()  # nothing to wait for while disabled
             if self._api is not None:
+                self._api.trace.finish(END_SWITCH_OFF)
                 # Ends the session's wait loop; its finally block disconnects.
                 self._api.disconnect_event.set()
         else:
@@ -480,6 +519,25 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
                 return True
         return False
 
+    async def async_load_session_log(self) -> None:
+        """Load the connection attempts saved before the last restart."""
+        if stored := await self._session_store.async_load():
+            self._session_log.extend(stored.get("sessions", []))
+
+    @callback
+    def _record_session(self, trace: SessionTrace) -> None:
+        """Keep a finished connection attempt for diagnostics."""
+        trace.finish("ended")
+        self._session_log.append(trace.as_dict())
+        self._session_store.async_delay_save(
+            lambda: {"sessions": list(self._session_log)}, 60
+        )
+
+    @property
+    def session_log(self) -> list[dict[str, Any]]:
+        """Return recent connection attempts, oldest first."""
+        return list(self._session_log)
+
     async def async_shutdown_disconnect(self) -> None:
         """End the session cleanly when Home Assistant stops.
 
@@ -493,6 +551,7 @@ class ChandlerSystemsCoordinator(ActiveBluetoothDataUpdateCoordinator[dict[str, 
         if api is None:
             return
         _LOGGER.debug("Home Assistant stopping, disconnecting %s", self.address)
+        api.trace.finish(END_SHUTDOWN)
         # Ends the session's wait loop; its finally block then finds the API
         # already disconnected.
         api.disconnect_event.set()
